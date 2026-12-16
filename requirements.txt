@@ -1,1 +1,6 @@
+# BRN Tracker — dependências (v3.1.1)
+# Só precisa de Flask + flask-cors.
+# Flask puxa: blinker, click, itsdangerous, jinja2, markupsafe, werkzeug.
+
 flask>=3.0.0
+flask-cors>=4.0.0
