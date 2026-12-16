@@ -1,25 +1,27 @@
 """
-tracker.py — Tracker HTTP para descoberta de peers BRN (v3.1.0)
+tracker.py — Tracker HTTP para descoberta de peers BRN (v3.1.1)
 ================================================================
+v3.1.1 (2026-12-16) — CORS OPCIONAL (fix do deploy):
+  [FIX] `from flask_cors import CORS` em try/except. Se flask-cors
+        não estiver instalado, usa fallback manual (before_request +
+        after_request) que responde preflight OPTIONS e adiciona
+        Access-Control-Allow-Origin em todas as respostas. Antes o
+        deploy no Render morria com ModuleNotFoundError: flask_cors.
+  [KEEP] 100% do v3.1.0: validação ipaddress, ProxyFix, rate limit,
+        persistência JSON atômica, /version, MAX_PER_IP, etc.
 v3.1.0 (2026-12-14) — Hardening e deploy:
   [SEC] Validação IPv4/IPv6 via `ipaddress`; rejeita loopback,
         link-local, unspecified e reserved. IPs privados (LAN/Tailscale)
         só aceitos com BRN_TRACKER_ALLOW_PRIVATE=1.
-  [SEC] Rate limit usa IP real atrás de proxy confiável (BRN_TRUSTED_PROXIES),
-        com ProxyFix opcional; não confia em X-Forwarded-For sem proxy.
-  [SEC] Tamanho máximo do corpo (64 KiB) e teto de peers por IP anunciante.
-  [NEW] Persistência JSON atômica em data/peers.json (sobrevive a restart
-        em hosts efêmeros como Render free).
-  [NEW] GET /version; versão exposta em /stats e na raiz.
-  [NEW] Rate limit leve também em GET /peers (anti-scraping).
-v3 (base):
-  [FIX] Thread-safe (Lock em PEERS); cleanup thread própria; TTL por peer;
-        rate limit por IP; porta 1-65535; JSON inválido → 400 explícito;
-        uuid/height/work opcionais; /peers?full=1; /stats; CORS.
+  [SEC] Rate limit usa IP real atrás de proxy confiável
+        (BRN_TRUSTED_PROXIES), com ProxyFix opcional.
+  [SEC] Tamanho máximo do corpo (64 KiB) e teto de peers por IP.
+  [NEW] Persistência JSON atômica em data/peers.json.
+  [NEW] GET /version; versão em /stats e na raiz.
+  [NEW] Rate limit leve também em GET /peers.
 ================================================================
 """
 from flask import Flask, request, jsonify
-from flask_cors import CORS
 import os
 import re
 import time
@@ -30,7 +32,17 @@ import logging
 from pathlib import Path
 from collections import defaultdict
 
-__version__ = "3.1.0"
+# ============================================================
+# CORS — flask-cors é OPCIONAL (v3.1.1)
+# ============================================================
+try:
+    from flask_cors import CORS as _CORS
+    _HAS_CORS = True
+except ImportError:
+    _CORS = None
+    _HAS_CORS = False
+
+__version__ = "3.1.1"
 APP_SERVICE = "brn-tracker"
 
 # ============================================================
@@ -68,13 +80,44 @@ ADDR_RE = re.compile(
 # ============================================================
 app = Flask(__name__)
 app.config["MAX_CONTENT_LENGTH"] = MAX_BODY_BYTES
-CORS(app, resources={
-    r"/*": {
-        "origins": "*",
-        "methods": ["GET", "POST"],
-        "allow_headers": ["Content-Type"],
-    }
-})
+
+logging.basicConfig(
+    level=logging.INFO,
+    format="%(asctime)s [%(levelname)s] %(message)s",
+)
+log = logging.getLogger("tracker")
+
+# Configura CORS: flask-cors se disponível, senão fallback manual
+if _HAS_CORS:
+    _CORS(app, resources={
+        r"/*": {
+            "origins": "*",
+            "methods": ["GET", "POST"],
+            "allow_headers": ["Content-Type"],
+        }
+    })
+    log.info("CORS: flask-cors ativo (v%s)", __version__)
+else:
+    log.warning(
+        "CORS: flask-cors NÃO instalado — usando fallback manual. "
+        "Adicione 'flask-cors>=4.0.0' ao requirements.txt do repo."
+    )
+
+    @app.before_request
+    def _handle_preflight():
+        if request.method == "OPTIONS":
+            resp = app.make_response(("", 204))
+            resp.headers["Access-Control-Allow-Origin"] = "*"
+            resp.headers["Access-Control-Allow-Methods"] = "GET, POST, OPTIONS"
+            resp.headers["Access-Control-Allow-Headers"] = "Content-Type"
+            resp.headers["Access-Control-Max-Age"] = "600"
+            return resp
+
+    @app.after_request
+    def _add_cors_headers(response):
+        response.headers.setdefault("Access-Control-Allow-Origin", "*")
+        return response
+
 
 _START_TS = time.time()
 
@@ -87,12 +130,6 @@ _rate_last_cleanup = [time.time()]
 
 _cleanup_started = [False]
 _cleanup_lock = threading.Lock()
-
-logging.basicConfig(
-    level=logging.INFO,
-    format="%(asctime)s [%(levelname)s] %(message)s",
-)
-log = logging.getLogger("tracker")
 
 
 # ============================================================
@@ -350,7 +387,6 @@ def anunciar():
         entry = PEERS.get(addr)
         novo = entry is None
         if entry is None:
-            # Teto de peers distintos por IP anunciante (anti-spam).
             em_uso = sum(1 for v in PEERS.values()
                          if v.get("announced_by") == ip)
             if em_uso >= MAX_PER_IP:
@@ -379,7 +415,6 @@ def anunciar():
                 entry["work"] = work
         total = len(PEERS)
 
-    # Persiste imediatamente quando um peer novo entra (sobrevive a crash).
     if novo:
         _save_snapshot()
 
@@ -393,7 +428,7 @@ def anunciar():
 @app.route("/peers", methods=["GET"])
 def peers():
     ip = _get_client_ip()
-    _rate_ok(ip)  # limite leve de leitura; não bloqueia client legítimo
+    _rate_ok(ip)
 
     agora = time.time()
     with PEERS_LOCK:
@@ -444,6 +479,7 @@ def stats():
         "rate_limit":       RATE_LIMIT,
         "rate_buckets":     n_buckets,
         "allow_private":    ALLOW_PRIVATE,
+        "cors_backend":     "flask-cors" if _HAS_CORS else "manual",
         "uptime_s":         int(agora - _START_TS),
         "server_ts":        int(agora),
     })
@@ -477,6 +513,8 @@ def raiz():
                      if agora - v["last_seen"] <= TTL)
     return (
         f"BRN Tracker v{__version__} — {ativos} peers ativos (TTL={TTL}s)\n"
+        f"CORS: {'flask-cors' if _HAS_CORS else 'manual fallback'}\n"
+        f"allow_private: {ALLOW_PRIVATE}\n"
         f"Endpoints:\n"
         f"  POST /anunciar      {{\"address\": \"ip:porta\", \"uuid\": \"...\", \"height\": N}}\n"
         f"  GET  /peers         lista de strings\n"
@@ -493,7 +531,7 @@ def raiz():
 if __name__ == "__main__":
     log.info("BRN Tracker v%s — http://0.0.0.0:%d", __version__, PORT)
     log.info("   TTL=%ds | Cleanup=%ds | Max=%d | Max/IP=%d | Rate=%d/min | "
-             "allow_private=%s",
+             "allow_private=%s | cors=%s",
              TTL, CLEANUP_INTERVAL, MAX_PEERS, MAX_PER_IP, RATE_LIMIT,
-             ALLOW_PRIVATE)
+             ALLOW_PRIVATE, "flask-cors" if _HAS_CORS else "manual")
     app.run(host="0.0.0.0", port=PORT, debug=False, threaded=True)
